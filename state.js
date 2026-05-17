@@ -1,0 +1,56 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+
+const EMPTY_STATE = () => ({ clipped: [], failures: {} });
+
+export async function loadState(stateFile) {
+  try {
+    const raw = await fs.readFile(stateFile, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed.clipped)) parsed.clipped = [];
+    if (!parsed.failures || typeof parsed.failures !== 'object') parsed.failures = {};
+    return parsed;
+  } catch (e) {
+    if (e.code === 'ENOENT') return EMPTY_STATE();
+    throw new Error(`failed to read state file ${stateFile}: ${e.message}`);
+  }
+}
+
+export async function saveState(state, stateFile) {
+  const dir = path.dirname(path.resolve(stateFile));
+  await fs.mkdir(dir, { recursive: true });
+  const tmp = `${stateFile}.tmp-${process.pid}`;
+  const json = JSON.stringify(state, null, 2);
+  await fs.writeFile(tmp, json, 'utf8');
+  await fs.rename(tmp, stateFile);
+}
+
+export function isClipped(state, url) {
+  return state.clipped.some((entry) => entry.url === url);
+}
+
+export function shouldSkip(state, url, config) {
+  if (isClipped(state, url)) return true;
+  const f = state.failures[url];
+  if (f && f.count >= config.maxFailureCount) return true;
+  return false;
+}
+
+export function addClipped(state, url, config) {
+  if (isClipped(state, url)) return;
+  state.clipped.push({ url, clippedAt: new Date().toISOString() });
+  if (state.clipped.length > config.maxClippedHistory) {
+    state.clipped.splice(0, state.clipped.length - config.maxClippedHistory);
+  }
+  // 成功したら failure 記録はクリア
+  if (state.failures[url]) delete state.failures[url];
+}
+
+export function recordFailure(state, url, err) {
+  const existing = state.failures[url] || { count: 0 };
+  state.failures[url] = {
+    count: existing.count + 1,
+    lastAt: new Date().toISOString(),
+    lastError: err && err.message ? err.message : String(err),
+  };
+}

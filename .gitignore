@@ -1,0 +1,13 @@
+node_modules/
+profile/
+state.json
+logs/
+*.log
+extensions/
+.DS_Store
+
+# 実設定（実 URL・実パスを含む）。config.example.js をコピーして作成する
+config.js
+
+# Claude Code のローカル設定
+.claude/

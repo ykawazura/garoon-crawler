@@ -1,0 +1,16 @@
+{
+  "name": "garoon-clipper",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "Garoon の通知ページを巡回し HTML と整形 Markdown を Obsidian vault に保存する CLI",
+  "scripts": {
+    "setup": "node clip.js --setup",
+    "dry-run": "node clip.js --dry-run",
+    "start": "node clip.js"
+  },
+  "dependencies": {
+    "playwright": "^1.48.0",
+    "turndown": "^7.2.0"
+  }
+}
