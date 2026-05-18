@@ -124,15 +124,45 @@ function extractInPage({ type, sel, noiseSelectors }) {
       .join('\n\n');
   }
 
-  return { body, comments };
+  // 最終更新者: コメントがあれば最新コメント（DOM 先頭＝新→旧順）の投稿者、
+  // 無ければ差出人。schedule は viewTableSubInfo-grn の「更新者」（末尾の
+  // ユーザーリンク）、message/bulletin/discussion は宛先・コメント・メンション
+  // 内のユーザーリンクを除いた最初のユーザーリンク。
+  // 改行等の空白は畳むが、Garoon の氏名は姓名間が全角空白(U+3000)のため保持する。
+  const cleanName = (el) =>
+    el ? el.textContent.replace(/[^\S　]+/g, ' ').trim() : '';
+  let lastUpdater = '';
+  if (comments.length > 0) {
+    lastUpdater = comments[0].user.replace(/[^\S　]+/g, ' ').trim();
+  } else if (type === 'schedule') {
+    const sub = document.querySelector('.viewTableSubInfo-grn');
+    const links = sub
+      ? Array.from(sub.querySelectorAll('a.js_open_user_profile_dialog'))
+      : [];
+    lastUpdater = cleanName(links[links.length - 1]);
+  } else {
+    const sender = Array.from(
+      document.querySelectorAll('a.js_open_user_profile_dialog')
+    ).find(
+      (x) =>
+        !x.closest('.comment_main_grn') &&
+        !x.closest('.user_grn') &&
+        !x.closest('.schedule_member_base_grn') &&
+        !x.closest('[class*="mention"]')
+    );
+    lastUpdater = cleanName(sender);
+  }
+
+  return { body, comments, lastUpdater };
 }
 
-function assemble(url, body, comments, updated, attachments, title) {
+function assemble(url, body, comments, updated, attachments, title, updatedBy) {
   const lines = [
     '---',
     `title: "${title}"`,
     `source: "${url}"`,
     `updated: ${updated}`,
+    `updated_by: "${updatedBy || ''}"`,
     'tags:',
     '  - "garoon"',
     '---',
@@ -263,6 +293,7 @@ export async function extractAttachments(page) {
 // updated に入れる。null の場合はクリップ日にフォールバックする。
 // attachments は [{ name, relPath }]（ダウンロード済み添付）。
 // title は frontmatter の title（ファイル名の日時・hash を除いたタイトル）。
+// frontmatter の updated_by（最終更新者）はページ DOM から抽出する。
 export async function buildMarkdown(
   page,
   url,
@@ -281,7 +312,7 @@ export async function buildMarkdown(
 
   const type = detectType(url);
   const sel = SELECTORS[type] || SELECTORS.message;
-  const { body, comments } = await page.evaluate(extractInPage, {
+  const { body, comments, lastUpdater } = await page.evaluate(extractInPage, {
     type,
     sel,
     noiseSelectors: NOISE_SELECTORS,
@@ -301,6 +332,7 @@ export async function buildMarkdown(
     comments,
     lastUpdated || todayString(),
     attachments,
-    title
+    title,
+    lastUpdater
   );
 }
