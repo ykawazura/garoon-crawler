@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promises as fs } from 'node:fs';
 import crypto from 'node:crypto';
 import config from './config.js';
@@ -13,7 +13,11 @@ import {
   isClipped,
 } from './state.js';
 import { createLogger } from './logger.js';
-import { buildMarkdown } from './extract.js';
+import {
+  buildMarkdown,
+  extractLastUpdated,
+  extractAttachments,
+} from './extract.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -109,16 +113,43 @@ async function collectTargets(page, cfg) {
   return Array.from(new Set(hrefs));
 }
 
-// 拡張子なしの basename を返す。呼び出し側で .html / .md を付与する。
-function makeBasename(url, title) {
-  const safe = (title || 'untitled')
-    .replace(/[\\/:*?"<>|\r\n\t]/g, '_')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 100) || 'untitled';
+// UTF-8 バイト数が maxBytes 以内に収まるよう文字単位で切り詰める。
+function clampBytes(str, maxBytes) {
+  let bytes = 0;
+  let out = '';
+  for (const ch of str) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (bytes + b > maxBytes) break;
+    bytes += b;
+    out += ch;
+  }
+  return out;
+}
+
+// 拡張子なしの basename と、その中のタイトル部分 title を返す。
+// 呼び出し側は basename に .html / .md を付与する。
+// title は日時プレフィックス・hash を含まない、ファイル名と同一表記のタイトル
+// （frontmatter の title 用）。
+// lastUpdated（'YYYY-MM-DD HH:MM'）があれば basename 先頭に付ける。
+function makeBasename(url, title, lastUpdated) {
   // 同タイトルの衝突回避 + URL からの逆引き用に SHA-1 を付与
   const hash = crypto.createHash('sha1').update(url).digest('hex').slice(0, 8);
-  return `${safe} (${hash})`;
+  // ファイル名に ':' は使えないため除去する（'01:44' → '0144'）
+  const prefix = lastUpdated ? `${lastUpdated.replace(':', '')}-` : '';
+  const suffix = ` (${hash})`;
+  // ファイル名はファイルシステム上限（255 バイト）に収める。
+  // 拡張子（'.html' = 5 バイト）と前後の固定部を引いた残りをタイトル枠とする。
+  const titleBudget =
+    255 - Buffer.byteLength(prefix + suffix, 'utf8') - '.html'.length;
+  const safe =
+    clampBytes(
+      (title || 'untitled')
+        .replace(/[\\/:*?"<>|\r\n\t]/g, '_')
+        .replace(/\s+/g, ' ')
+        .trim(),
+      titleBudget
+    ) || 'untitled';
+  return { basename: `${prefix}${safe}${suffix}`, title: safe };
 }
 
 async function writeHtml(saveDir, basename, html) {
@@ -128,21 +159,117 @@ async function writeHtml(saveDir, basename, html) {
   return filepath;
 }
 
+// 添付ファイル名をファイルシステム安全な形に整える。
+// 拡張子を保ったまま stem を 200 バイト以内に切り詰める。
+function safeAttachmentName(name) {
+  const cleaned = (name || 'attachment')
+    .replace(/[\\/:*?"<>|\r\n\t]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const ext = path.extname(cleaned);
+  const stem = cleaned.slice(0, cleaned.length - ext.length);
+  const budget = 200 - Buffer.byteLength(ext, 'utf8');
+  return (clampBytes(stem, budget) || 'attachment') + ext;
+}
+
+// 通知ページの添付ファイルを認証済みセッションでダウンロードし、
+// <htmlSaveDir>/Attachments/<basename>/ 配下に保存する。
+// 同一ファイル（Garoon の fid）が過去にダウンロード済みなら再取得せず、
+// state.attachments に記録済みの既存パスへのリンクを返す。
+// 戻り値は md 用の [{ name, relPath }]。
+// 個別ファイルの失敗は警告ログのみで、他ファイル・html 保存には影響しない。
+export async function downloadAttachments(context, page, cfg, state, basename, logger) {
+  const items = await extractAttachments(page);
+  if (items.length === 0) return [];
+  const dir = path.join(cfg.htmlSaveDir, 'Attachments', basename);
+  const used = new Set();
+  const out = [];
+  let registryChanged = false;
+  for (const it of items) {
+    // 過去にダウンロード済みの同一 fid は再取得せず既存パスへリンクする
+    if (it.fid && state.attachments[it.fid]) {
+      const known = state.attachments[it.fid];
+      try {
+        await fs.access(path.join(cfg.htmlSaveDir, known));
+        out.push({ name: path.basename(known), relPath: known });
+        logger.info(`attachment (既存を再利用): ${known}`);
+        continue;
+      } catch {
+        // 登録済みだが実体が消えている → 取り直す
+        delete state.attachments[it.fid];
+        registryChanged = true;
+      }
+    }
+    try {
+      const resp = await context.request.get(it.url);
+      if (!resp.ok()) throw new Error(`HTTP ${resp.status()}`);
+      const body = await resp.body();
+      await fs.mkdir(dir, { recursive: true });
+      let fname = safeAttachmentName(it.name);
+      // 同一通知内で同名ファイルが衝突する場合は連番を付ける
+      if (used.has(fname)) {
+        const ext = path.extname(fname);
+        const stem = fname.slice(0, fname.length - ext.length);
+        let i = 2;
+        while (used.has(`${stem} (${i})${ext}`)) i++;
+        fname = `${stem} (${i})${ext}`;
+      }
+      used.add(fname);
+      await fs.writeFile(path.join(dir, fname), body);
+      const relPath = `Attachments/${basename}/${fname}`;
+      out.push({ name: fname, relPath });
+      if (it.fid) {
+        state.attachments[it.fid] = relPath;
+        registryChanged = true;
+      }
+      logger.info(`attachment: ${fname}`);
+    } catch (e) {
+      logger.info(`添付 1 件失敗: ${it.name} : ${e.message}`);
+    }
+  }
+  if (registryChanged) {
+    await saveState(state, cfg.stateFile).catch(() => {});
+  }
+  return out;
+}
+
 async function clipOne(context, url, cfg, state, logger) {
   const page = await context.newPage();
   try {
     await gotoEnsureAuth(page, url, cfg, logger);
     const title = await page.title();
     const html = await page.content();
-    const basename = makeBasename(url, title);
+    const lastUpdated = await extractLastUpdated(page);
+    const { basename, title: cleanTitle } = makeBasename(url, title, lastUpdated);
     const filepath = await writeHtml(cfg.htmlSaveDir, basename, html);
     addClipped(state, url, cfg);
     await saveState(state, cfg.stateFile);
     logger.info(`saved: ${filepath}`);
 
+    // 添付ファイルをダウンロード。失敗しても html 保存・state 記録は成功扱い。
+    let attachments = [];
+    try {
+      attachments = await downloadAttachments(
+        context,
+        page,
+        cfg,
+        state,
+        basename,
+        logger
+      );
+    } catch (e) {
+      logger.info(`添付ダウンロード失敗 (html は保存済み): ${url} : ${e.message}`);
+    }
+
     // .md は .html の派生物。生成に失敗しても html 保存と state 記録は成功扱い。
     try {
-      const md = await buildMarkdown(page, url);
+      const md = await buildMarkdown(
+        page,
+        url,
+        lastUpdated,
+        attachments,
+        cleanTitle
+      );
       if (md) {
         const mdPath = path.join(cfg.htmlSaveDir, `${basename}.md`);
         await fs.writeFile(mdPath, md, 'utf8');
@@ -325,7 +452,10 @@ async function main() {
   }
 }
 
-main().catch((e) => {
-  console.error(e.stack || e.message);
-  process.exit(1);
-});
+// CLI として直接起動されたときのみ実行する（import 時は実行しない）。
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((e) => {
+    console.error(e.stack || e.message);
+    process.exit(1);
+  });
+}

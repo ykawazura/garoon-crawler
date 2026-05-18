@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
-const EMPTY_STATE = () => ({ clipped: [], failures: {} });
+const EMPTY_STATE = () => ({ clipped: [], failures: {}, attachments: {} });
 
 export async function loadState(stateFile) {
   try {
@@ -9,6 +9,10 @@ export async function loadState(stateFile) {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed.clipped)) parsed.clipped = [];
     if (!parsed.failures || typeof parsed.failures !== 'object') parsed.failures = {};
+    // attachments: ダウンロード済み添付の fid → 保存先相対パス。重複DL防止用。
+    if (!parsed.attachments || typeof parsed.attachments !== 'object') {
+      parsed.attachments = {};
+    }
     return parsed;
   } catch (e) {
     if (e.code === 'ENOENT') return EMPTY_STATE();

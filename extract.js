@@ -127,11 +127,12 @@ function extractInPage({ type, sel, noiseSelectors }) {
   return { body, comments };
 }
 
-function assemble(url, body, comments) {
+function assemble(url, body, comments, updated, attachments, title) {
   const lines = [
     '---',
+    `title: "${title}"`,
     `source: "${url}"`,
-    `created: ${todayString()}`,
+    `updated: ${updated}`,
     'tags:',
     '  - "garoon"',
     '---',
@@ -139,12 +140,26 @@ function assemble(url, body, comments) {
     '',
     body.trim(),
     '',
+  ];
+
+  if (attachments && attachments.length > 0) {
+    lines.push('## 添付ファイル', '');
+    for (const a of attachments) {
+      // ファイル名内の [ ] はリンクテキストを壊すためエスケープする。
+      // パスは <> で囲み、スペース・日本語・() をそのまま解決させる。
+      const label = a.name.replace(/[[\]]/g, '\\$&');
+      lines.push(`- [${label}](<${a.relPath}>)`);
+    }
+    lines.push('');
+  }
+
+  lines.push(
     '---',
     '',
     '## コメント',
     '',
-    '> [!info]- 投稿者一覧（新→旧順）',
-  ];
+    '> [!info]- 投稿者一覧（新→旧順）'
+  );
 
   if (comments.length === 0) {
     lines.push('> ');
@@ -167,8 +182,94 @@ function assemble(url, body, comments) {
   return lines.join('\n') + '\n';
 }
 
-// page から整形 Markdown 文字列を生成する。本文が空なら null を返す。
-export async function buildMarkdown(page, url) {
+// 通知ページの「最終更新日時」を 'YYYY-MM-DD HH:MM' 形式で返す。
+// ページ内の日時表記（コメントの投稿/編集日時・本文の登録/送信日時）のうち
+// 最も新しいものを採用する。コメントがあれば最新コメントの日時、無ければ本文の
+// 登録/送信日時が最大値になる。本文テキストや schedule のイベント日時（未来日付）は
+// 投稿日時ではないため走査対象から除外する。日時が見つからなければ null。
+export async function extractLastUpdated(page) {
+  return page.evaluate(() => {
+    const RE = /(\d{4})年(\d{1,2})月(\d{1,2})日[^0-9]{0,8}(\d{1,2}):(\d{2})/g;
+    const pad = (n) => String(n).padStart(2, '0');
+    // 本文テキスト等、投稿日時でない日付を含みうる領域は走査対象から除外する
+    const EXCLUDE =
+      'pre.format_contents, .discussion_richtext_grn, .schedule_text_noticeable_grn';
+    const inExcluded = (node) => {
+      for (let el = node.parentElement; el; el = el.parentElement) {
+        if (el.matches && el.matches(EXCLUDE)) return true;
+      }
+      return false;
+    };
+    // 未来日付（予定のイベント日時など）は最終更新日時ではないため除外する
+    const limit = Date.now() + 60 * 60 * 1000;
+    if (!document.body) return null;
+    const walker = document.createTreeWalker(
+      document.body,
+      NodeFilter.SHOW_TEXT
+    );
+    let best = null;
+    let bestTs = -1;
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      if (inExcluded(n)) continue;
+      for (const m of n.textContent.matchAll(RE)) {
+        const ts = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]).getTime();
+        if (Number.isNaN(ts) || ts > limit || ts <= bestTs) continue;
+        bestTs = ts;
+        best = `${m[1]}-${pad(m[2])}-${pad(m[3])} ${pad(m[4])}:${m[5]}`;
+      }
+    }
+    return best;
+  });
+}
+
+// 通知ページの添付ファイル一覧を [{ name, url, fid }] で返す。
+// name はアンカーのテキスト（= ファイル名）、url はダウンロード用の絶対 URL、
+// fid は Garoon の内部ファイル ID（重複排除・ダウンロード済み判定のキー）。
+// 「添付ファイルの一括ダウンロード」ウィジェット内のリンクは除外する。
+export async function extractAttachments(page) {
+  return page.evaluate(() => {
+    const anchors = Array.from(
+      document.querySelectorAll('a[href*="file_download.csp"]')
+    );
+    const seen = new Set();
+    const out = [];
+    for (const a of anchors) {
+      if (a.closest('.download_all_grn')) continue;
+      const href = a.getAttribute('href') || '';
+      if (!href) continue;
+      // Garoon の内部ファイル ID。重複排除キー兼ダウンロード済み判定キー。
+      const fidMatch = href.match(/[?&]fid=(\d+)/);
+      const fid = fidMatch ? fidMatch[1] : null;
+      const key = fid || a.href;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      let name = (a.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!name) {
+        // アイコンのみでテキストが無い場合は URL パスからファイル名を復元
+        try {
+          name = decodeURIComponent((href.split('/-/')[1] || '').split('?')[0]);
+        } catch {
+          name = '';
+        }
+      }
+      out.push({ name: name || 'attachment', url: a.href, fid });
+    }
+    return out;
+  });
+}
+
+// page から整形 Markdown 文字列を生成する。本文・コメント・添付がすべて
+// 空なら null を返す。lastUpdated（'YYYY-MM-DD HH:MM'）は frontmatter の
+// updated に入れる。null の場合はクリップ日にフォールバックする。
+// attachments は [{ name, relPath }]（ダウンロード済み添付）。
+// title は frontmatter の title（ファイル名の日時・hash を除いたタイトル）。
+export async function buildMarkdown(
+  page,
+  url,
+  lastUpdated,
+  attachments = [],
+  title = ''
+) {
   try {
     await fs.access(TURNDOWN_PATH);
   } catch {
@@ -186,7 +287,20 @@ export async function buildMarkdown(page, url) {
     noiseSelectors: NOISE_SELECTORS,
   });
 
-  // 本文・コメントとも空なら Markdown 化しない
-  if ((!body || !body.trim()) && comments.length === 0) return null;
-  return assemble(url, body, comments);
+  // 本文・コメント・添付がすべて空なら Markdown 化しない
+  if (
+    (!body || !body.trim()) &&
+    comments.length === 0 &&
+    attachments.length === 0
+  ) {
+    return null;
+  }
+  return assemble(
+    url,
+    body,
+    comments,
+    lastUpdated || todayString(),
+    attachments,
+    title
+  );
 }

@@ -4,7 +4,10 @@ Garoon の既読通知一覧を定期的に巡回し、各通知ページを Obs
 
 - Playwright の `launchPersistentContext` で Chromium を非ヘッドレスで起動
 - 通知一覧から各通知へのリンクを抽出し、未保存分を順次開く
-- 各通知ページを `<タイトル> (hash).html` として丸ごと保存し、同名の `<タイトル> (hash).md`（frontmatter + `## 本文` + `## コメント` の整形 Markdown）も書き出す。`.md` は後から LLM で内容を整理しやすくするための派生物
+- 各通知ページを `<最終更新日時>-<タイトル> (hash).html` として丸ごと保存し、同名の `.md`（frontmatter + `## 本文` + `## 添付ファイル` + `## コメント` の整形 Markdown）も書き出す。`.md` は後から LLM で内容を整理しやすくするための派生物
+- ファイル名先頭の最終更新日時（`YYYY-MM-DD HHmm` 形式）は通知内の最新コメント日時。コメントが無ければ本文の登録/送信日時を使う
+- 通知ページの添付ファイルを認証済みセッションでダウンロードし `Attachments/<同名 basename>/` に保存。`.md` の `## 添付ファイル` セクションからローカルファイルへリンクする（添付が無ければセクション自体を省略）
+- 同じファイル（Garoon 内部の `fid`）が過去のクロールでダウンロード済みなら再取得せず、既存ファイルへのリンクを張る。`state.json` の `attachments` に `fid → 保存先相対パス` を記録。スレッド型（discussion/space）で同一添付が複数通知に現れても重複ダウンロードしない
 - 保存済み URL は `state.json` で永続化、同じ通知の重複保存を防止
 
 ## 必要環境
@@ -105,12 +108,13 @@ node clip.js
 未クリップの通知を最大 `maxClipsPerRun` 件（デフォルト 20）まで順次クリップします。
 
 実行後:
-- `config.js` の `htmlSaveDir` 配下に `<タイトル> (hash).html` と同名の `.md` が保存される
+- `config.js` の `htmlSaveDir` 配下に `<最終更新日時>-<タイトル> (hash).html` と同名の `.md` が保存される
+- 通知に添付ファイルがあれば `htmlSaveDir/Attachments/<同名 basename>/` にダウンロードされ、`.md` の `## 添付ファイル` からリンクされる
 - `state.json` に処理済み URL が追記される
 - `logs/clip-YYYYMMDD-HHmmss.log` に実行ログが保存される
 - 標準出力に取得 / 新規 / 成功 / 失敗 / スキップの件数サマリ
 
-`.html` を正本とし、`.md` はその派生物です。`.md` 生成に失敗しても（DOM 変化で本文が抽出できない等）`.html` 保存と `state.json` 記録は成功扱いで続行し、ログに `md スキップ` / `md 生成失敗` が残ります。
+`.html` を正本とし、`.md` と添付ファイルはその派生物です。`.md` 生成や添付ダウンロードに失敗しても（DOM 変化で本文が抽出できない、添付がサーバから取得できない等）`.html` 保存と `state.json` 記録は成功扱いで続行し、ログに `md スキップ` / `md 生成失敗` / `添付 1 件失敗` が残ります。ダウンロードに成功した添付だけが `.md` の `## 添付ファイル` にリンクされます。
 
 ### 失敗時の挙動
 
@@ -225,7 +229,7 @@ Garoonクローラ/
 ├── config.js            # ユーザー設定（git 管理外、各自で作成）
 ├── state.js             # state.json の atomic read/write
 ├── logger.js            # file + console ロガー
-├── state.json           # クリップ済み URL の記録（自動生成）
+├── state.json           # クリップ済み URL・ダウンロード済み添付の記録（自動生成）
 ├── profile/             # Chromium 専用プロファイル（--setup で生成、git 管理外）
 ├── logs/                # 実行ログ
 ├── .gitignore
