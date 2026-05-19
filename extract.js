@@ -156,21 +156,29 @@ function extractInPage({ type, sel, noiseSelectors }) {
   return { body, comments, lastUpdater };
 }
 
-function assemble(url, body, comments, updated, attachments, title, updatedBy) {
-  const lines = [
-    '---',
-    `title: "${title}"`,
-    `source: "${url}"`,
+function assemble(
+  url,
+  body,
+  comments,
+  updated,
+  attachments,
+  title,
+  updatedBy,
+  htmlFile
+) {
+  const fm = ['---', `title: "${title}"`, `source: "${url}"`];
+  // html は同フォルダの保存 html ファイルへの Obsidian wiki link。
+  // 値が [ で始まるため YAML では二重引用符で囲む必要がある。
+  if (htmlFile) fm.push(`html: "[[${htmlFile}]]"`);
+  fm.push(
     `updated: ${updated}`,
     `updated_by: "${updatedBy || ''}"`,
     'tags:',
     '  - "garoon"',
-    '---',
-    '## 本文',
-    '',
-    body.trim(),
-    '',
-  ];
+    '---'
+  );
+
+  const lines = [...fm, '## 本文', '', body.trim(), ''];
 
   if (attachments && attachments.length > 0) {
     lines.push('## 添付ファイル', '');
@@ -183,30 +191,13 @@ function assemble(url, body, comments, updated, attachments, title, updatedBy) {
     lines.push('');
   }
 
-  lines.push(
-    '---',
-    '',
-    '## コメント',
-    '',
-    '> [!info]- 投稿者一覧（新→旧順）'
-  );
-
-  if (comments.length === 0) {
-    lines.push('> ');
-  } else {
-    // num は Garoon 側で末尾コロン付き（例 "57:"）。schedule は num 無し。
-    for (const c of comments) {
-      lines.push(`> ${c.num}${c.user}${c.date}`);
-    }
-  }
-  lines.push('');
-
+  // コメントは各投稿を `## 番号投稿者日時` 見出し付きで新→旧順に並べ、
+  // 投稿間は --- で区切る。投稿が無ければコメント領域は出力しない。
   comments.forEach((c, i) => {
-    lines.push(c.md.trim());
-    lines.push('');
-    if (i < comments.length - 1) {
-      lines.push('---', '');
-    }
+    if (i === 0) lines.push('---', '');
+    // num は Garoon 側で末尾コロン付き（例 "57:"）。schedule は num 無し。
+    lines.push(`## ${c.num}${c.user}${c.date}`, '', c.md.trim(), '');
+    if (i < comments.length - 1) lines.push('---', '');
   });
 
   return lines.join('\n') + '\n';
@@ -293,13 +284,16 @@ export async function extractAttachments(page) {
 // updated に入れる。null の場合はクリップ日にフォールバックする。
 // attachments は [{ name, relPath }]（ダウンロード済み添付）。
 // title は frontmatter の title（ファイル名の日時・hash を除いたタイトル）。
+// htmlFile は同フォルダの保存 html ファイル名。frontmatter の html に
+// Obsidian wiki link として出力する（省略時は html 行を出さない）。
 // frontmatter の updated_by（最終更新者）はページ DOM から抽出する。
 export async function buildMarkdown(
   page,
   url,
   lastUpdated,
   attachments = [],
-  title = ''
+  title = '',
+  htmlFile = ''
 ) {
   try {
     await fs.access(TURNDOWN_PATH);
@@ -333,6 +327,7 @@ export async function buildMarkdown(
     lastUpdated || todayString(),
     attachments,
     title,
-    lastUpdater
+    lastUpdater,
+    htmlFile
   );
 }

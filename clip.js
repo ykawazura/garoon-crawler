@@ -268,7 +268,8 @@ async function clipOne(context, url, cfg, state, logger) {
         url,
         lastUpdated,
         attachments,
-        cleanTitle
+        cleanTitle,
+        `${basename}.html`
       );
       if (md) {
         const mdPath = path.join(cfg.htmlSaveDir, `${basename}.md`);
