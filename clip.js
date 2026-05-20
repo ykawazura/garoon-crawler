@@ -126,14 +126,19 @@ function clampBytes(str, maxBytes) {
   return out;
 }
 
+// URL から basename 末尾に付く 8 桁 SHA-1 を計算する。
+// 同タイトルの衝突回避 + URL からの逆引き用。
+export function urlHash(url) {
+  return crypto.createHash('sha1').update(url).digest('hex').slice(0, 8);
+}
+
 // 拡張子なしの basename と、その中のタイトル部分 title を返す。
 // 呼び出し側は basename に .html / .md を付与する。
 // title は日時プレフィックス・hash を含まない、ファイル名と同一表記のタイトル
 // （frontmatter の title 用）。
 // lastUpdated（'YYYY-MM-DD HH:MM'）があれば basename 先頭に付ける。
 function makeBasename(url, title, lastUpdated) {
-  // 同タイトルの衝突回避 + URL からの逆引き用に SHA-1 を付与
-  const hash = crypto.createHash('sha1').update(url).digest('hex').slice(0, 8);
+  const hash = urlHash(url);
   // ファイル名に ':' は使えないため除去する（'01:44' → '0144'）
   const prefix = lastUpdated ? `${lastUpdated.replace(':', '')}-` : '';
   const suffix = ` (${hash})`;
@@ -157,6 +162,52 @@ async function writeHtml(saveDir, basename, html) {
   const filepath = path.join(saveDir, `${basename}.html`);
   await fs.writeFile(filepath, html, 'utf8');
   return filepath;
+}
+
+// saveDir 内の保存済み html ファイル名末尾 `(hash).html` から hash 集合を作る。
+// .html は正本。clipped 済みでも実体が消えた通知（iCloud 同期等での欠落）を
+// 検出し、再取得するために使う。
+export async function collectSavedHashes(saveDir) {
+  let files;
+  try {
+    files = await fs.readdir(saveDir);
+  } catch {
+    return new Set(); // 保存先がまだ無い（初回実行）
+  }
+  const hashes = new Set();
+  for (const f of files) {
+    const m = f.match(/\(([0-9a-f]{8})\)\.html$/);
+    if (m) hashes.add(m[1]);
+  }
+  return hashes;
+}
+
+// 渡された相対パスの各コンポーネントを、NFC 一致で実ディスク上の名前に置換する。
+// macOS / iCloud は mkdir したフォルダ名を勝手に NFD に正規化することがあり、
+// その場合 memory 上の NFC 文字列を md リンクに書くと Obsidian の literal な
+// markdown link が解決できなくなる（wiki-link は耐性あり）。書き込み直後に
+// 親フォルダを readdir し、NFC 等価で一致するエントリの実バイト列を採用する。
+async function resolveOnDiskRelPath(rootAbs, relPath) {
+  const parts = relPath.split('/').filter(Boolean);
+  let curAbs = rootAbs;
+  const resolved = [];
+  for (const part of parts) {
+    const wanted = part.normalize('NFC');
+    let entries;
+    try {
+      entries = await fs.readdir(curAbs);
+    } catch {
+      // 親が読めない場合は元成分を維持して継続
+      resolved.push(part);
+      curAbs = path.join(curAbs, part);
+      continue;
+    }
+    const match = entries.find((e) => e.normalize('NFC') === wanted);
+    const actual = match || part;
+    resolved.push(actual);
+    curAbs = path.join(curAbs, actual);
+  }
+  return resolved.join('/');
 }
 
 // 添付ファイル名をファイルシステム安全な形に整える。
@@ -191,8 +242,14 @@ export async function downloadAttachments(context, page, cfg, state, basename, l
       const known = state.attachments[it.fid];
       try {
         await fs.access(path.join(cfg.htmlSaveDir, known));
-        out.push({ name: path.basename(known), relPath: known });
-        logger.info(`attachment (既存を再利用): ${known}`);
+        // 実ディスク上の名前 (NFC/NFD) に合わせて relPath を再解決する
+        const resolved = await resolveOnDiskRelPath(cfg.htmlSaveDir, known);
+        out.push({ name: path.basename(resolved), relPath: resolved });
+        if (resolved !== known) {
+          state.attachments[it.fid] = resolved;
+          registryChanged = true;
+        }
+        logger.info(`attachment (既存を再利用): ${resolved}`);
         continue;
       } catch {
         // 登録済みだが実体が消えている → 取り直す
@@ -216,8 +273,13 @@ export async function downloadAttachments(context, page, cfg, state, basename, l
       }
       used.add(fname);
       await fs.writeFile(path.join(dir, fname), body);
-      const relPath = `Attachments/${basename}/${fname}`;
-      out.push({ name: fname, relPath });
+      // memory 上の NFC/NFD と実ディスク上のバイト列がズレることがあるため、
+      // 書き込み直後に readdir で実名を取り、md に書く相対パスを揃える。
+      const relPath = await resolveOnDiskRelPath(
+        cfg.htmlSaveDir,
+        `Attachments/${basename}/${fname}`
+      );
+      out.push({ name: path.basename(relPath), relPath });
       if (it.fid) {
         state.attachments[it.fid] = relPath;
         registryChanged = true;
@@ -404,14 +466,21 @@ async function runNormal() {
       logger.debug('全 URL:', urls);
       await page.close().catch(() => {});
 
+      // 保存済み html の hash 集合。clipped 済みでも実体 html が消えていれば
+      // 再取得する（iCloud 同期等で html だけ失われたときの自己修復）。
+      const savedHashes = await collectSavedHashes(cfg.htmlSaveDir);
       const targets = [];
       for (const u of urls) {
-        if (isClipped(state, u)) continue;
+        const alreadyClipped = isClipped(state, u);
+        // clipped 済みかつ保存 html が残っていれば従来どおりスキップ
+        if (alreadyClipped && savedHashes.has(urlHash(u))) continue;
         if (shouldSkip(state, u, cfg)) {
           skipped++;
           logger.debug(`skip (failure count): ${u}`);
           continue;
         }
+        // clipped 済みなのに到達 = 保存 html が消失している → 再取得
+        if (alreadyClipped) logger.info(`再取得 (保存 html 消失): ${u}`);
         targets.push(u);
         if (targets.length >= cfg.maxClipsPerRun) break;
       }

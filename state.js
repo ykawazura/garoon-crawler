@@ -33,11 +33,12 @@ export function isClipped(state, url) {
   return state.clipped.some((entry) => entry.url === url);
 }
 
+// failure 回数が上限に達した URL はスキップ対象。
+// clipped 済みかどうかは呼び出し側で判定する
+// （html が消失した clipped 通知の再取得を許すため）。
 export function shouldSkip(state, url, config) {
-  if (isClipped(state, url)) return true;
   const f = state.failures[url];
-  if (f && f.count >= config.maxFailureCount) return true;
-  return false;
+  return Boolean(f && f.count >= config.maxFailureCount);
 }
 
 export function addClipped(state, url, config) {
